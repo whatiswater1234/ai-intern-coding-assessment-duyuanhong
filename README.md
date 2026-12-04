@@ -1,116 +1,81 @@
-# AI 效能平台实习考察题：代码任务执行服务
+# 代码任务执行服务
 
-本仓库是面向「AI 效能研发实习生」的考察题。候选人需要 fork 本仓库，在 3 天内实现一个可运行的小型服务，并在面试中演示与继续修改。
+云想万物「AI 效能研发实习生」笔试实现。服务将预置 Python 项目复制到独立工作目录，异步执行检查、测试或打包。可在运行中查询日志、取消任务，并在完成后下载产物。原始要求见 [题面](docs/ASSESSMENT.md)。
 
-## 考察目标
+## 启动与验证
 
-我们希望评估候选人的以下能力：
+在仓库根目录执行。需要 **Python 3.12+**，仅使用标准库，不需要安装依赖。
 
-- 理解需求并把模糊问题转化为可运行的工程实现
-- 后端接口设计、状态管理与错误处理
-- 进程、临时目录、日志等系统资源控制
-- 基本的权限与安全设计
-- 测试、复现与文档能力
-- 是否能用 AI 工具提升效率，并验证 AI 生成结果
+```shell
+# 启动 API；默认只监听 http://127.0.0.1:8000
+python -m task_service
 
-## 题目
+# 另开终端：一键演示（启动独立实例、使用随机本地端口，不影响已启动的服务）
+python scripts/demo.py
 
-请实现一个**代码任务执行服务**，用于在隔离的工作目录中执行代码检查、测试或构建任务，并支持查询任务状态、日志与产物。
-
-### 基本功能
-
-至少实现以下接口：
-
-1. 创建任务
-
-```
-POST /tasks
+# 运行自动化测试
+python -m unittest discover -s tests -v
 ```
 
-请求包含：
+使用 `--port 8001` 切换端口，按 `Ctrl+C` 停止服务。默认在 `tmp/task-service/` 保存 SQLite 数据；可设置 `TASK_DATA_DIR` 指定专用数据目录，使用 `TASK_WORKERS` 调整并发数（默认 2，范围 1–8）。同一数据目录只允许一个服务进程，重启不会重新执行中断的任务。
 
-- 代码来源，例如本地压缩包、预置仓库 ID 或指定目录
-- 任务类型，例如 `lint`、`test`、`build`
-- 可选的超时时间
+## 提交任务
 
-2. 查询任务状态
+`POST /tasks` 接收 JSON，只允许以下字段：
 
-```
-GET /tasks/{id}
-```
+| 字段 | 允许值 |
+|---|---|
+| `source` | `sample`（正常项目）、`failing`（测试故意失败）、`slow`（测试输出一行后等待 20 秒） |
+| `task_type` | `lint`（Python 语法与行尾空白检查）、`test`（`unittest` 并生成报告）、`build`（将工作副本打包成 ZIP） |
+| `timeout_seconds` | 可选，1–120 的整数，默认 15；从 worker 领取任务时起算，不包含排队时间 |
 
-返回：
-
-- 状态：`queued` / `running` / `succeeded` / `failed` / `timeout` / `cancelled`
-- 开始与结束时间
-- 退出码与错误信息
-
-3. 查看任务日志
-
-```
-GET /tasks/{id}/logs
-```
-
-要求：
-
-- 记录标准输出与错误输出
-- 日志有大小上限
-- 任务运行中也能读取已有日志
-
-4. 取消任务
-
-```
-POST /tasks/{id}/cancel
+```powershell
+# Windows PowerShell
+$base = 'http://127.0.0.1:8000'
+$job = Invoke-RestMethod "$base/tasks" -Method Post -ContentType 'application/json' `
+  -Body (@{source='sample'; task_type='test'; timeout_seconds=10} | ConvertTo-Json)
+$task = "$base/tasks/$($job.id)"
+Invoke-RestMethod $task
+Invoke-RestMethod "$task/logs"
+# 等任务进入终态，再查看并下载产物：
+$files = Invoke-RestMethod "$task/artifacts"
+$files.artifacts | ForEach-Object {
+  Invoke-WebRequest "$base$($_.download_url)" -OutFile $_.name
+}
+# 对仍在排队或运行的任务，可以调用：
+# Invoke-RestMethod "$task/cancel" -Method Post
 ```
 
-5. 查询产物
-
+```bash
+# macOS/Linux Shell
+curl -i http://127.0.0.1:8000/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"source":"sample","task_type":"test","timeout_seconds":10}'
+# 将 Location 的路径（如 /tasks/<id>）填入以下变量
+task='http://127.0.0.1:8000/tasks/<id>'
+curl "$task"
+curl "$task/logs"
+curl "$task/artifacts"
+curl -OJ "$task/artifacts/test-report.json"
+# 对仍在排队或运行的任务，可以调用：curl -X POST "$task/cancel"
 ```
-GET /tasks/{id}/artifacts
-```
 
-任务完成后可返回测试报告、构建结果或压缩包。
+## API 一览
 
-### 安全与可靠性要求
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| `GET` | `/healthz` | 确认 HTTP 服务已启动 |
+| `POST` | `/tasks` | 返回 `202`、排队时的状态快照以及 `Location`；队列满返回 `429` |
+| `GET` | `/tasks/{id}` | 查询状态、UTC 时间、退出码、错误原因及是否已收到取消 |
+| `GET` | `/tasks/{id}/logs` | 读取 stdout/stderr 合并快照；返回 `text`、原始 `size_bytes`、`max_bytes` 和 `truncated` |
+| `POST` | `/tasks/{id}/cancel` | 运行中返回 `202`，稍后查询终态；取消排队任务或请求已结束的任务返回 `200` 与当前状态 |
+| `GET` | `/tasks/{id}/artifacts` | 返回 `{status, artifacts}`；每项有 `name`、`size_bytes` 和 `download_url` |
+| `GET` | `/tasks/{id}/artifacts/{name}` | 下载实际文件；产物尚未发布或不存在返回 `404` |
 
-- 只允许执行预先定义的任务类型，不允许直接执行任意 shell 字符串
-- 每个任务必须有超时
-- 日志不能无限增长
-- 任务完成后必须清理临时文件和子进程
-- 同一时间可并发执行多个任务
-- 需要考虑重复取消、任务不存在、服务重启等情况
+任务状态为 `queued`、`running`、`succeeded`、`failed`、`timeout`、`cancelled`。等待期间 `started_at` 为 `null`，未结束时 `finished_at` 为 `null`。没有可信任务退出码时（如超时、运行中取消、重启恢复），`exit_code` 为 `null`。合法但不存在的任务 ID 返回 `404`，参数无效返回 `422`，错误响应有 `detail` 字段。
 
-### 技术栈
+每任务默认保留前 **64 KiB** 日志，超过后继续读管道但丢弃超出部分。每任务至多发布一个 **4 MiB** 的产物：`test-report.json`（失败测试也可下载）、`dist.zip` 或无产物。默认最多同时执行 2 个任务，额外排队 16 个。
 
-可以使用 Rust、Python 或 Go 中任意一门语言。允许前端，但不是硬性要求。
+**使用边界：** 只接受服务自带的可信预置项目。不接收用户提供的目录、压缩包、Git URL 或命令。独立工作目录和进程清理不是操作系统级安全沙箱，不要把服务对外开放或用来运行不受信任的代码。
 
-### 允许使用 AI 工具
-
-可以使用 AI 辅助编码，但需要在 `AI_USAGE.md` 中说明 AI 参与了哪些部分，以及你如何验证 AI 生成的结果。
-
-## 提交要求
-
-请提交到本仓库的 Pull Request，内容包括：
-
-- 源代码
-- `README.md`：启动、使用与验证方法
-- `DESIGN.md`：设计方案、取舍与已知限制
-- `AI_USAGE.md`：AI 使用说明
-- 自动化测试
-- 演示视频或现场演示脚本
-
-详细提交指引见 [docs/SUBMISSION.md](docs/SUBMISSION.md)。
-
-## 时间与投入
-
-- 收到题目后 72 小时内完成
-- 建议实际投入 4–8 小时
-- 面试时现场运行项目，并完成一个追加需求
-
-## 后续面试
-
-通过初筛后，我们会安排约 60–90 分钟面试，包括：
-
-1. 候选人现场运行并讲解自己的实现
-2. 代码追问与方案讨论
-3. 现场新增一个小需求，观察候选人如何继续修改
+[设计决策](docs/DESIGN.md) · [AI 使用与验证](docs/AI_USAGE.md) · [提交与面试演示](docs/SUBMISSION.md)
